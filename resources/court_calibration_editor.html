@@ -12,10 +12,12 @@ body { background: #1a1a1a; color: #ddd; font-family: system-ui, sans-serif; }
 .header button.primary { background: #4a7a4a; border-color: #5a9a5a; }
 .header button:hover { background: #444; }
 .header button.primary:hover { background: #5a8a5a; }
+.header button:disabled { opacity: 0.4; cursor: default; }
 .header .spacer { flex: 1; }
 .header .info { color: #888; font-size: 12px; }
 .target { padding: 10px 20px; background: #2a3a4a; font-size: 15px; font-weight: 600; color: #9cf; }
 .target .done { color: #8f8; }
+.target .anchor { color: #fb5; }
 .canvas-wrap { position: relative; display: flex; justify-content: center; padding: 5px; overflow: hidden; height: calc(100vh - 100px); }
 canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: contain; }
 .instructions { position: fixed; bottom: 8px; left: 50%; transform: translateX(-50%); background: #333a; padding: 6px 14px; border-radius: 6px; font-size: 11px; color: #aaa; pointer-events: none; }
@@ -25,11 +27,11 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
 
 <div class="header">
   <h1>Court Calibration Editor</h1>
-  <button onclick="undo()">Undo</button>
-  <button onclick="skip()">Skip (not visible)</button>
+  <button id="undoBtn" onclick="undo()">Undo</button>
+  <button id="skipBtn" onclick="skip()">Skip (not visible)</button>
   <span class="spacer"></span>
   <span class="info" id="pointCount">0 points</span>
-  <button class="primary" onclick="saveAndClose()">Save Points</button>
+  <button class="primary" id="saveBtn" onclick="saveAndClose()" disabled>Save Points</button>
 </div>
 
 <div class="target" id="target"></div>
@@ -38,8 +40,8 @@ canvas { cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: conta
   <canvas id="canvas"></canvas>
 </div>
 
-<div class="instructions">
-  Click the court where the labeled point above is. Skip it if not visible in frame. Undo reverts the last click/skip.
+<div class="instructions" id="instructions">
+  First mark which basket is FAR and which is NEAR - those markers stay on screen as a constant reference for every point after.
 </div>
 
 <script>
@@ -47,6 +49,8 @@ const canvas = document.getElementById('canvas');
 const ctx = canvas.getContext('2d');
 const pointCountEl = document.getElementById('pointCount');
 const targetEl = document.getElementById('target');
+const saveBtn = document.getElementById('saveBtn');
+const instructionsEl = document.getElementById('instructions');
 
 // Data injected by Rust at generation time.
 const IMAGE_DATA = '{{IMAGE_DATA}}';
@@ -55,6 +59,11 @@ const IMAGE_HEIGHT = {{IMAGE_HEIGHT}};
 const POINT_LABELS = {{POINT_LABELS_JSON}};
 
 let image = null;
+// Persistent reference markers - set once at the start, never affected by
+// Undo/Skip on the real point list below, drawn every frame so "which
+// basket is far/near" is never ambiguous partway through a long click-
+// through (the failure mode this whole anchor step exists to prevent).
+const anchors = { far: null, near: null };
 // history[i] is either {label, x, y} (clicked) or {label, skipped: true}.
 const history = [];
 
@@ -75,11 +84,30 @@ async function init() {
   redraw();
 }
 
+// Phase state machine: place the FAR anchor, then the NEAR anchor, then
+// walk through POINT_LABELS as before.
+function phase() {
+  if (!anchors.far) return 'anchor-far';
+  if (!anchors.near) return 'anchor-near';
+  return 'points';
+}
+
 function currentLabel() {
   return history.length < POINT_LABELS.length ? POINT_LABELS[history.length] : null;
 }
 
 function updateTarget() {
+  const p = phase();
+  if (p === 'anchor-far') {
+    targetEl.innerHTML = '<span class="anchor">Click anywhere near/on the basket you will call FAR</span>';
+    saveBtn.disabled = true;
+    return;
+  }
+  if (p === 'anchor-near') {
+    targetEl.innerHTML = '<span class="anchor">Now click anywhere near/on the OTHER basket - this one is NEAR</span>';
+    saveBtn.disabled = true;
+    return;
+  }
   const label = currentLabel();
   if (label) {
     targetEl.textContent = `Click: ${label}  (${history.length + 1} / ${POINT_LABELS.length})`;
@@ -87,6 +115,20 @@ function updateTarget() {
   } else {
     targetEl.innerHTML = '<span class="done">All points done - click "Save Points".</span>';
   }
+  saveBtn.disabled = false;
+}
+
+function drawAnchor(x, y, label, color) {
+  ctx.beginPath();
+  ctx.arc(x, y, 10, 0, Math.PI * 2);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 3;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.font = 'bold 13px system-ui';
+  ctx.textAlign = 'center';
+  ctx.fillText(label, x, y - 16);
+  ctx.textAlign = 'left';
 }
 
 function redraw() {
@@ -100,10 +142,15 @@ function redraw() {
     ctx.font = '20px system-ui';
     ctx.textAlign = 'center';
     ctx.fillText('No image loaded', canvas.width / 2, canvas.height / 2);
+    ctx.textAlign = 'left';
   }
 
   const w = canvas.width;
   const h = canvas.height;
+
+  if (anchors.far) drawAnchor(anchors.far.x * w, anchors.far.y * h, 'FAR', '#fb5');
+  if (anchors.near) drawAnchor(anchors.near.x * w, anchors.near.y * h, 'NEAR', '#5bf');
+
   for (const entry of history) {
     if (entry.skipped) continue;
     const x = entry.x * w;
@@ -118,28 +165,50 @@ function redraw() {
   }
 
   const clicked = history.filter(e => !e.skipped).length;
-  pointCountEl.textContent = `${clicked} / ${POINT_LABELS.length} points clicked`;
+  if (phase() === 'points' || history.length > 0) {
+    pointCountEl.textContent = `${clicked} / ${POINT_LABELS.length} points clicked`;
+  }
   updateTarget();
 }
 
 canvas.addEventListener('click', (e) => {
-  const label = currentLabel();
-  if (!label) return;
   const rect = canvas.getBoundingClientRect();
   const scaleX = canvas.width / rect.width;
   const scaleY = canvas.height / rect.height;
   const x = (e.clientX - rect.left) * scaleX / canvas.width;
   const y = (e.clientY - rect.top) * scaleY / canvas.height;
+
+  const p = phase();
+  if (p === 'anchor-far') {
+    anchors.far = { x, y };
+    redraw();
+    return;
+  }
+  if (p === 'anchor-near') {
+    anchors.near = { x, y };
+    redraw();
+    return;
+  }
+  const label = currentLabel();
+  if (!label) return;
   history.push({ label, x: Math.round(x * 10000) / 10000, y: Math.round(y * 10000) / 10000 });
   redraw();
 });
 
 function undo() {
-  history.pop();
+  const p = phase();
+  if (p === 'anchor-near') {
+    anchors.far = null;
+  } else if (p === 'points' && history.length === 0) {
+    anchors.near = null;
+  } else {
+    history.pop();
+  }
   redraw();
 }
 
 function skip() {
+  if (phase() !== 'points') return; // anchors are not skippable, only the real points are
   const label = currentLabel();
   if (!label) return;
   history.push({ label, skipped: true });
@@ -147,6 +216,7 @@ function skip() {
 }
 
 function saveAndClose() {
+  if (phase() !== 'points') return;
   const points = history.filter(e => !e.skipped).map(e => ({ label: e.label, x: e.x, y: e.y }));
   const payload = { width: canvas.width, height: canvas.height, points };
   const json = JSON.stringify(payload, null, 2);
